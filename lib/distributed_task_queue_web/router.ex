@@ -91,13 +91,4 @@ defmodule DistributedTaskQueueWeb.Router do
       metrics: DistributedTaskQueueWeb.Telemetry,
       on_mount: [{DistributedTaskQueueWeb.ConsoleAuth, :dashboard}]
   end
-
-  # Swoosh mailbox preview in development only.
-  if Application.compile_env(:distributed_task_queue, :dev_routes) do
-    scope "/dev" do
-      pipe_through :browser
-
-      forward "/mailbox", Plug.Swoosh.MailboxPreview
-    end
-  end
 end

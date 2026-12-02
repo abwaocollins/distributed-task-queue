@@ -54,7 +54,9 @@ defmodule DistributedTaskQueue.DemoTest do
       urls = jobs |> Enum.map(& &1.payload["url"]) |> Enum.sort()
       assert Enum.map(urls, &Path.basename/1) == ["email", "payments", "warehouse"]
 
-      assert [body] = jobs |> Enum.map(& &1.payload["body"]) |> Enum.uniq() |> Enum.map(&Jason.decode!/1)
+      assert [body] =
+               jobs |> Enum.map(& &1.payload["body"]) |> Enum.uniq() |> Enum.map(&Jason.decode!/1)
+
       assert body["order_id"] =~ ~r/^ACME-[0-9A-F]{6}$/
       assert is_number(body["total"]) and body["total"] >= 5 and body["total"] <= 250
       assert is_binary(body["customer"])
@@ -110,6 +112,23 @@ defmodule DistributedTaskQueue.DemoTest do
       Demo.seed()
 
       refute Repo.get_by!(CronJob, name: "acme-orders").enabled
+    end
+  end
+
+  describe "heal/0" do
+    test "brings back a demo a visitor broke: deleted queue, paused queue, disabled crons" do
+      Demo.seed()
+      {:ok, _} = DistributedTaskQueue.delete_queue("demo")
+      {:ok, _} = DistributedTaskQueue.pause_queue("webhooks")
+      report = Repo.get_by!(CronJob, name: "acme-daily-sales-report")
+      {:ok, _} = DistributedTaskQueue.disable_cron_job(report)
+
+      Demo.heal()
+
+      assert %Queue{paused: false} = Repo.get_by(Queue, name: "demo")
+      assert %Queue{paused: false} = Repo.get_by(Queue, name: "webhooks")
+      assert Repo.get_by!(CronJob, name: "acme-orders").enabled
+      assert Repo.get_by!(CronJob, name: "acme-daily-sales-report").enabled
     end
   end
 

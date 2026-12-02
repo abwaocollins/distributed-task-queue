@@ -6,6 +6,14 @@ defmodule DistributedTaskQueueWeb.WebhookControllerTest do
   # A literal IP needs no DNS lookup, and test config allows private targets.
   @url "http://127.0.0.1:9/hook"
 
+  # The webhooks queue exists in every real boot (QueueBootstrapper). Paused so
+  # enqueued jobs are not sent while a test inspects them.
+  setup do
+    :ok = Webhooks.ensure_queue()
+    {:ok, _} = DistributedTaskQueue.pause_queue("webhooks")
+    :ok
+  end
+
   defp set_env(key, value) do
     old = Application.get_env(:distributed_task_queue, key)
     Application.put_env(:distributed_task_queue, key, value)

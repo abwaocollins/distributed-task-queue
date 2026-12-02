@@ -1,7 +1,7 @@
 defmodule DistributedTaskQueue.CronScheduler do
   use GenServer
 
-  alias DistributedTaskQueue.{CronJob, Job, Queue, QueueCache, Repo}
+  alias DistributedTaskQueue.{CronJob, Job, Queue, Repo}
   import Ecto.Query
   require Logger
 
@@ -101,15 +101,19 @@ defmodule DistributedTaskQueue.CronScheduler do
   end
 
   defp maybe_fire(cron) do
+    # Read from the row, not this node's cache, so a pause made on another
+    # node holds here too.
+    queue = DistributedTaskQueue.get_queue(cron.queue_name)
+
     cond do
       # Enqueueing into a queue that does not exist produces a job nothing can
       # ever claim — and with overlap: false that one job blocks the cron
       # permanently. Skipping instead keeps the cron recoverable: create the
       # queue and the next tick fires on its own.
-      queue_missing?(cron.queue_name) ->
+      is_nil(queue) ->
         skip(cron, :queue_missing)
 
-      queue_paused?(cron.queue_name) ->
+      queue.paused ->
         skip(cron, :queue_paused)
 
       not cron.overlap and not no_active_jobs?(cron.id) ->
@@ -221,8 +225,6 @@ defmodule DistributedTaskQueue.CronScheduler do
     Logger.info("CronScheduler: skipped cron #{cron.id} (#{cron.name}): #{reason}")
   end
 
-  defp queue_missing?(queue_name), do: is_nil(DistributedTaskQueue.get_queue(queue_name))
-
   defp report_missing_queues do
     Enum.each(missing_queues(), fn {cron_name, queue_name} ->
       Logger.error(
@@ -231,13 +233,6 @@ defmodule DistributedTaskQueue.CronScheduler do
           "DistributedTaskQueue.add_queue(#{inspect(queue_name)})"
       )
     end)
-  end
-
-  defp queue_paused?(queue_name) do
-    case QueueCache.get(queue_name) do
-      %{paused: true} -> true
-      _ -> false
-    end
   end
 
   # "retryable" counts as active: a run backing off between attempts has not

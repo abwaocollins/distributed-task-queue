@@ -10,6 +10,19 @@ defmodule DistributedTaskQueueWeb.JobControllerTest do
       assert length(jobs) >= 2
     end
 
+    test "returns one page at a time with limit and after_id", %{conn: conn} do
+      queue = insert(:queue)
+      [a, b, c] = for _ <- 1..3, do: insert(:job, queue_name: queue.name)
+
+      page1 = get(conn, ~p"/api/jobs?queue=#{queue.name}&limit=2") |> json_response(200)
+      assert Enum.map(page1["data"], & &1["id"]) == [a.id, b.id]
+
+      page2 =
+        get(conn, ~p"/api/jobs?queue=#{queue.name}&limit=2&after_id=#{b.id}") |> json_response(200)
+
+      assert Enum.map(page2["data"], & &1["id"]) == [c.id]
+    end
+
     test "filters by queue name", %{conn: conn} do
       queue = insert(:queue, name: "target")
       insert(:job, queue_name: queue.name)
@@ -57,6 +70,18 @@ defmodule DistributedTaskQueueWeb.JobControllerTest do
   end
 
   describe "POST /api/jobs" do
+    # Paused so the enqueued jobs stay where the assertions can see them.
+    setup do
+      insert(:queue, name: "emails", paused: true)
+      :ok
+    end
+
+    test "returns 422 when the queue does not exist", %{conn: conn} do
+      params = %{queue_name: "no-such-queue", worker_module: "DistributedTaskQueue.EmailWorker", payload: %{}}
+      conn = post(conn, ~p"/api/jobs", params)
+      assert %{"error" => _} = json_response(conn, 422)
+    end
+
     test "enqueues a job with required fields", %{conn: conn} do
       params = %{
         queue_name: "emails",

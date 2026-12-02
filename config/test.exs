@@ -20,12 +20,6 @@ config :distributed_task_queue, DistributedTaskQueueWeb.Endpoint,
   secret_key_base: "lV5gPQXHJr89A8LW35ZmxFMrDDrm+grTsUNdXLz394/oUqalW8ocEo1SVM6axLQU",
   server: false
 
-# In test we don't send emails
-config :distributed_task_queue, DistributedTaskQueue.Mailer, adapter: Swoosh.Adapters.Test
-
-# Disable swoosh api client as it is only required for production adapters
-config :swoosh, :api_client, false
-
 # Print only warnings and errors during test
 config :logger, level: :warning
 
