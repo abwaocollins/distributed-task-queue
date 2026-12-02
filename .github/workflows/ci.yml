@@ -8,7 +8,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: setup-beam has no OTP 25 build for ubuntu-26.04, which is what
+    # ubuntu-latest became, and OTP 25 is the floor this matrix tests.
+    runs-on: ubuntu-24.04
     name: test (Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }} / Postgres ${{ matrix.postgres }})
 
     # The floor (what `mix.exs` allows and local dev runs, on Postgres 17) and

@@ -76,7 +76,7 @@ defmodule DistributedTaskQueue.Worker do
       :ok ->
         duration = System.monotonic_time(:millisecond) - t0
         :telemetry.execute([:dtq, :job, :completed], %{duration: duration}, metadata)
-        DistributedTaskQueue.update_job_status(job.id, "completed")
+        DistributedTaskQueue.settle_job(job, "completed")
 
       {:error, reason} ->
         fail(job, reason_to_string(reason), metadata, t0)
@@ -87,6 +87,10 @@ defmodule DistributedTaskQueue.Worker do
     end
   rescue
     e -> fail(job, Exception.message(e), metadata, t0)
+  catch
+    # throw/exit are not exceptions; without this the row would sit `started`
+    # until the reaper's threshold.
+    kind, value -> fail(job, Exception.format_banner(kind, value), metadata, t0)
   end
 
   defp reason_to_string(reason) when is_binary(reason), do: reason
@@ -110,6 +114,6 @@ defmodule DistributedTaskQueue.Worker do
     new_status =
       if force_discard? or job.attempts + 1 >= job.max_attempts, do: "discarded", else: "retryable"
 
-    DistributedTaskQueue.update_job_status(job.id, new_status, reason_str)
+    DistributedTaskQueue.settle_job(job, new_status, reason_str)
   end
 end

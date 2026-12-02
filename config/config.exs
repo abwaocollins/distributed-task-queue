@@ -31,15 +31,6 @@ config :distributed_task_queue, DistributedTaskQueueWeb.Endpoint,
   pubsub_server: DistributedTaskQueue.PubSub,
   live_view: [signing_salt: "olCd+4mg"]
 
-# Configures the mailer
-#
-# By default it uses the "Local" adapter which stores the emails
-# locally. You can see the emails in your browser, at "/dev/mailbox".
-#
-# For production it's recommended to configure a different adapter
-# at the `config/runtime.exs`.
-config :distributed_task_queue, DistributedTaskQueue.Mailer, adapter: Swoosh.Adapters.Local
-
 # Configure esbuild (the version is required)
 config :esbuild,
   version: "0.17.11",
@@ -75,7 +66,9 @@ config :phoenix, :json_library, Jason
 # that job will be run twice.
 config :distributed_task_queue, :reaper,
   rescue_after_seconds: 3_600,
-  interval_ms: 60_000
+  interval_ms: 60_000,
+  # Finished jobs (completed, stopped, deleted) older than this are deleted.
+  keep_finished_seconds: 7 * 86_400
 
 # Webhook targets. `targets: :demo_receivers` limits delivery to this app's own
 # demo receiver URLs (for a public demo). `allow_private_targets: false` refuses

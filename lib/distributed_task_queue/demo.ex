@@ -12,6 +12,9 @@ defmodule DistributedTaskQueue.Demo do
   `@prune_interval_ms` it deletes old finished jobs from the demo and webhooks queues, so a
   demo left running for months does not grow the jobs table without bound.
   Nothing outside those queues is touched.
+
+  Every `@heal_interval_ms` it also undoes what a visitor to the public console
+  can break: a deleted or paused demo queue, a deleted or disabled demo cron.
   """
   use GenServer
   require Logger
@@ -22,6 +25,7 @@ defmodule DistributedTaskQueue.Demo do
   import Ecto.Query
 
   @prune_interval_ms 10 * 60_000
+  @heal_interval_ms 60_000
   @keep_finished_seconds 3_600
   @keep_dead_seconds 24 * 3_600
 
@@ -86,6 +90,24 @@ defmodule DistributedTaskQueue.Demo do
     end)
   end
 
+  @doc """
+  Put the demo back the way `seed/0` makes it: recreate missing queues and
+  crons, resume paused demo queues, re-enable demo crons.
+  """
+  def heal do
+    seed()
+
+    for name <- queue_names(),
+        %{paused: true} <- [DistributedTaskQueue.get_queue(name)],
+        do: DistributedTaskQueue.resume_queue(name)
+
+    for %{"name" => name} <- crons(),
+        %CronJob{enabled: false} = cron <- [Repo.get_by(CronJob, name: name)],
+        do: DistributedTaskQueue.enable_cron_job(cron)
+
+    :ok
+  end
+
   @doc "Delete old completed and dead-lettered jobs from the demo queues. Returns the count."
   def prune do
     now = DateTime.utc_now()
@@ -112,10 +134,17 @@ defmodule DistributedTaskQueue.Demo do
   def handle_continue(:seed, state) do
     safely(&seed/0)
     Process.send_after(self(), :prune, @prune_interval_ms)
+    Process.send_after(self(), :heal, @heal_interval_ms)
     {:noreply, state}
   end
 
   @impl true
+  def handle_info(:heal, state) do
+    safely(&heal/0)
+    Process.send_after(self(), :heal, @heal_interval_ms)
+    {:noreply, state}
+  end
+
   def handle_info(:prune, state) do
     safely(&prune/0)
     Process.send_after(self(), :prune, @prune_interval_ms)

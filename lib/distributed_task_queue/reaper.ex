@@ -18,6 +18,11 @@ defmodule DistributedTaskQueue.Reaper do
       (distributed) node: every unnamed node is `nonode@nohost`, so two of them
       sharing a database would rescue each other's running jobs.
 
+  Each tick also deletes finished jobs (completed, stopped or deleted) older
+  than `keep_finished_seconds` (default seven days), so the jobs table and
+  webhook delivery history do not grow without bound. Dead-lettered jobs are
+  kept: someone still has to look at them.
+
   A rescued job is treated like a failed attempt: back to `retryable` with
   backoff, or `discarded` (dead letter) if it was on its last attempt.
 
@@ -32,6 +37,7 @@ defmodule DistributedTaskQueue.Reaper do
 
   @default_rescue_after_seconds 3_600
   @default_interval_ms 60_000
+  @default_keep_finished_seconds 7 * 86_400
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -44,6 +50,21 @@ defmodule DistributedTaskQueue.Reaper do
       :stale,
       "orphaned: still started after #{rescue_after_seconds}s"
     )
+  end
+
+  @doc "Delete finished jobs last touched more than `keep_seconds` ago. Returns `{:ok, count}`."
+  def prune_finished(keep_seconds \\ keep_finished_seconds()) do
+    cutoff = NaiveDateTime.add(NaiveDateTime.utc_now(), -keep_seconds, :second)
+
+    # Deliveries go with their job (on_delete: :delete_all).
+    {count, _} =
+      Repo.delete_all(
+        from(j in Job,
+          where: j.status in ["completed", "cancelled", "deleted"] and j.updated_at < ^cutoff
+        )
+      )
+
+    {:ok, count}
   end
 
   @doc "Rescue jobs this node had marked `started`. Returns `{:ok, count}`."
@@ -70,6 +91,7 @@ defmodule DistributedTaskQueue.Reaper do
   @impl true
   def handle_info(:rescue, state) do
     safely(&rescue_stale/0)
+    safely(&prune_finished/0)
     schedule()
     {:noreply, state}
   end
@@ -137,6 +159,9 @@ defmodule DistributedTaskQueue.Reaper do
     do: config(:rescue_after_seconds, @default_rescue_after_seconds)
 
   defp interval_ms, do: config(:interval_ms, @default_interval_ms)
+
+  defp keep_finished_seconds,
+    do: config(:keep_finished_seconds, @default_keep_finished_seconds)
 
   defp config(key, default),
     do: :distributed_task_queue |> Application.get_env(:reaper, []) |> Keyword.get(key, default)

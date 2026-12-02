@@ -23,6 +23,9 @@ kill_signal = "SIGTERM"
   DTQ_DEMO_MODE = "true"
   # Webhooks may only target the built-in demo receivers.
   DTQ_WEBHOOK_TARGETS = "demo"
+  # Every job on the demo finishes well under a minute (webhooks cap at 60s),
+  # so a job still `started` after 3 minutes lost its node. Default is 1 hour.
+  DTQ_RESCUE_AFTER_SECONDS = "180"
 
 [http_service]
   internal_port = 8080

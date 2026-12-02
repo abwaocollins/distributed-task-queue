@@ -52,7 +52,7 @@ flowchart TB
 |---|---|
 | `QueueManager` | One GenServer per queue. Polls for claimable work, holds a fixed set of concurrency slots, traps exits so a crashed worker returns its slot. Self-terminates when idle. |
 | `WorkerSupervisor` + `Registry` | Queues are started and stopped at runtime, addressed by name rather than pid. |
-| `QueueCache` | GenServer-owned ETS table of queue metadata. `QueueManager` reads pause state from memory on every poll instead of hitting the database. |
+| `QueueCache` | GenServer-owned ETS table of queue metadata. `QueueManager` reads pause state from memory on every poll to skip a pointless claim. It is per node, so the claim query itself also checks `queues.paused`: a pause made on any node stops claims on all of them. |
 | `QueueBootstrapper` | Starts a manager for every queue row at boot, via `handle_continue`. |
 | `CronScheduler` | Self-scheduling poll loop. Runs on **every** node — safety comes from atomic tick claiming, not from being a singleton. |
 | `Worker` | The behaviour user code implements, plus the dispatch trust boundary. |
@@ -64,7 +64,7 @@ flowchart TB
 1. **Enqueue** — a row lands in `jobs` with status `pending`, a `worker_module` string, and a JSON payload.
 2. **Claim** — the queue's `QueueManager` claims one row inside a transaction, using `SELECT … FOR UPDATE SKIP LOCKED` followed by a targeted `UPDATE` while the lock is still held. Status becomes `started` and `attempted_by` records which node took it.
 3. **Dispatch** — `worker_module` is resolved to a real module (see [the trust boundary](#the-worker_module-trust-boundary)) and `perform/1` is called in a supervised task.
-4. **Settle** — `:ok` marks the job `completed`. An error or a raise marks it `retryable` with `next_retry_at = now + min(15 × 2^attempts, 3600)` seconds, or `discarded` once `attempts` reaches `max_attempts`.
+4. **Settle** — `:ok` marks the job `completed`. An error or a raise (or a `throw`/`exit`) marks it `retryable` with `next_retry_at = now + min(15 × 2^attempts, 3600)` seconds plus up to 25% random jitter, or `discarded` once `attempts` reaches `max_attempts`.
 5. **Dead-letter** — discarded jobs are flagged `dead_letter: true`, keeping their original queue so they can be inspected and requeued.
 6. **Rescue** — a job left `started` by a worker that died is put back for retry by the `Reaper` (see [Orphaned jobs](#orphaned-jobs)).
 
@@ -77,9 +77,9 @@ Every enqueue goes through `add_job/2`, which starts the queue's manager or wake
 | | |
 |---|---|
 | **Race-safe claiming** | No two workers run the same job, verified against real concurrent connections rather than reasoned about |
-| **Exponential backoff** | `min(15 × 2^attempts, 3600)` seconds, capped at one hour |
+| **Exponential backoff** | `min(15 × 2^attempts, 3600)` seconds plus up to 25% jitter, so jobs that failed together don't retry in lockstep |
 | **Dead-letter queue** | Exhausted jobs are retained and queryable; requeue one or all |
-| **Queue pause / resume** | Stops claiming; in-flight jobs finish; the manager stays alive |
+| **Queue pause / resume** | Stops claiming on every node; in-flight jobs finish |
 | **Runtime queue management** | Create, edit, pause, and delete queues without a deploy, from the console or the API |
 | **Cron scheduling** | Cron expressions or fixed intervals, with timezone and DST handling |
 | **Overlap policy** | Per-cron control over whether a run may start while the previous one is still going |
@@ -183,9 +183,9 @@ curl -X POST localhost:4000/api/jobs \
 | `POST` | `/api/queues/:name/start` | Start a queue's manager |
 | `POST` | `/api/queues/:name/stop` | Stop a queue's manager |
 | `DELETE` | `/api/queues/:name` | Delete a queue and cascade its jobs |
-| `GET` | `/api/jobs` | List jobs (filterable) |
+| `GET` | `/api/jobs` | List jobs, oldest first: `queue`, `status`, `limit` (default 100, max 1000), `after_id` for the next page |
 | `GET` | `/api/jobs/:id` | Fetch one job |
-| `POST` | `/api/jobs` | Enqueue a job |
+| `POST` | `/api/jobs` | Enqueue a job. `422` if the queue does not exist |
 | `POST` | `/api/webhooks` | Enqueue a webhook: an HTTP request to deliver now or later (see [Webhooks](#webhooks)) |
 | `DELETE` | `/api/jobs/:id` | Soft-delete a job |
 | `POST` | `/api/jobs/:id/retry` | Run a job again from scratch: a finished one (completed, discarded, stopped) reruns, a waiting one runs now. `409` if it is running |
@@ -341,7 +341,7 @@ curl -X POST localhost:4000/api/cron_jobs \
 
 ### The demo
 
-With `DTQ_DEMO_MODE=true` the service tells its story through webhooks. A fictional shop, **Acme Store**, places an order every ten seconds; each order becomes three webhooks to in-app receivers (Payments, Email, Warehouse) that answer after a short random delay and occasionally fail, and a "daily sales report" webhook runs on a schedule. A **Demo controls** panel switches each receiver Online or Offline: take the Warehouse offline and its jobs start retrying with growing delays; bring it back and the backlog drains, and anything that ran out of attempts lands in Dead letter, where one click requeues it. Offline switches reset by themselves after five minutes. The Overview page opens with a short plain-English intro for first-time visitors.
+With `DTQ_DEMO_MODE=true` the service tells its story through webhooks. A fictional shop, **Acme Store**, places an order every ten seconds; each order becomes three webhooks to in-app receivers (Payments, Email, Warehouse) that answer after a short random delay and occasionally fail, and a "daily sales report" webhook runs on a schedule. A **Demo controls** panel switches each receiver Online or Offline: take the Warehouse offline and its jobs start retrying with growing delays; bring it back and the backlog drains, and anything that ran out of attempts lands in Dead letter, where one click requeues it. Offline switches reset by themselves after five minutes, and every minute the demo puts back any demo queue or cron a visitor deleted, paused or disabled. The Overview page opens with a short plain-English intro for first-time visitors.
 
 ## Scheduled jobs
 
@@ -384,13 +384,18 @@ PostgreSQL serialises the row write, so exactly one node sees `count == 1` and o
 
 A job whose worker dies mid-run — node lost, process killed — stays `started`, and nothing else ever moves it. `DistributedTaskQueue.Reaper` rescues such jobs on two rules:
 
-- **Stale:** `started` longer than `rescue_after_seconds` (default one hour), checked every minute. Set it above your slowest job's runtime, or that job will run twice.
+- **Stale:** `started` longer than `rescue_after_seconds` (default one hour, `DTQ_RESCUE_AFTER_SECONDS` in production; the Fly demo uses 180), checked every minute. Set it above your slowest job's runtime, or that job will run twice.
 - **Own node at boot:** a named node that just started cannot still be running the jobs it had marked `started`, so it rescues them immediately. Skipped on unnamed nodes, since every one of them is `nonode@nohost`.
 
 A rescued job is treated as a failed attempt: back to `retryable` with backoff, or dead-lettered if it was on its last one. Jobs this node's manager is actually running are never rescued, however long they take, and rows are locked `FOR UPDATE SKIP LOCKED` so a reaper on every node is safe. Each rescue emits `[:dtq, :job, :rescued]`.
 
+**A late result can't overwrite a newer run.** A worker records its result only if the row still carries the `attempted_by` and `started_at` of its own claim. A worker the reaper gave up on that finishes after the job was re-claimed is ignored, rather than marking the new run completed or bumping its attempts.
+
+The same tick deletes finished jobs (completed, stopped, deleted) older than `keep_finished_seconds` (default seven days), with their delivery history. Dead-lettered jobs are kept.
+
 ```elixir
-config :distributed_task_queue, :reaper, rescue_after_seconds: 3_600, interval_ms: 60_000
+config :distributed_task_queue, :reaper,
+  rescue_after_seconds: 3_600, interval_ms: 60_000, keep_finished_seconds: 7 * 86_400
 ```
 
 ## Engineering notes
@@ -453,7 +458,7 @@ mix credo             # linting
 mix dialyzer          # type checking
 ```
 
-339 tests, covering the API controllers and their authentication, every console page (filters, create/edit/delete, inline validation, live refresh from telemetry), the bootstrapper, cron scheduling and overlap policy, the ETS cache, pause semantics, live reconfiguration, orphan rescue, worker dispatch and its security boundary, webhook validation, signing, delivery outcomes and target safety, the demo receivers, and a dedicated concurrency suite that drives real parallel connections. CI runs the suite against PostgreSQL on every push and pull request.
+400+ tests, covering the API controllers and their authentication, every console page (filters, create/edit/delete, inline validation, live refresh from telemetry), the bootstrapper, cron scheduling and overlap policy, the ETS cache, pause semantics, live reconfiguration, orphan rescue, worker dispatch and its security boundary, webhook validation, signing, delivery outcomes and target safety, the demo receivers, and a dedicated concurrency suite that drives real parallel connections. CI runs the suite against PostgreSQL on every push and pull request.
 
 ## Running locally
 

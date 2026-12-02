@@ -16,10 +16,16 @@ defmodule DistributedTaskQueue do
   manager's next poll instead.
   """
   def add_job(queue_name, job_attrs) do
-    result =
-      %Job{}
-      |> Job.changeset(Map.merge(job_attrs, %{"queue_name" => queue_name}))
-      |> Repo.insert()
+    changeset = Job.changeset(%Job{}, Map.merge(job_attrs, %{"queue_name" => queue_name}))
+
+    # A job in a queue with no row is never claimed, so refuse it up front
+    # rather than accept work that would sit `pending` forever.
+    changeset =
+      if is_binary(queue_name) and get_queue(queue_name) != nil,
+        do: changeset,
+        else: Ecto.Changeset.add_error(changeset, :queue_name, "does not exist")
+
+    result = Repo.insert(changeset)
 
     case result do
       {:ok, job} -> ensure_queue_running(job.queue_name)
@@ -47,80 +53,37 @@ defmodule DistributedTaskQueue do
     add_queue(%{"name" => queue_name})
   end
 
-  def add_job_error(job_id, error_message) do
-    job = Repo.get(Job, job_id)
-    if job do
-      job
-      |> Job.changeset(%{"error_message" => error_message})
-      |> Repo.update()
-    else
-      {:error, "Job not found"}
-    end
-  end
-
-  def list_jobs, do: Repo.all(Job)
-
   def get_job(job_id) do
     Repo.one(from j in Job, where: j.id == ^job_id and is_nil(j.deleted_at))
   end
 
   def list_queues, do: Repo.all(Queue)
 
-  def list_pending_jobs do
-    Repo.all(from j in Job, where: j.status == "pending")
-  end
-
   def list_dead_letter_jobs do
     Repo.all(from j in Job, where: j.dead_letter == true, order_by: [desc: j.discarded_at])
   end
 
+  @doc """
+  Put a dead-lettered job back to run from scratch. Same reset as `retry_job/1`,
+  limited to dead-lettered jobs.
+  """
   def requeue_dead_letter_job(job_id) do
-    job = Repo.get(Job, job_id)
-
-    cond do
-      is_nil(job) ->
-        {:error, :not_found}
-
-      job.dead_letter != true ->
-        {:error, :not_dead_letter}
-
-      true ->
-        result =
-          job
-          |> Job.changeset(%{
-            "status" => "pending",
-            "dead_letter" => false,
-            "attempts" => 0,
-            "worker_id" => nil,
-            "error_message" => nil,
-            "discarded_at" => nil,
-            "next_retry_at" => nil,
-            "started_at" => nil,
-            "completed_at" => nil
-          })
-          |> Repo.update()
-
-        case result do
-          {:ok, updated} ->
-            ensure_queue_running(updated.queue_name)
-            {:ok, updated}
-
-          other ->
-            other
-        end
+    case Repo.get(Job, job_id) do
+      nil -> {:error, :not_found}
+      %Job{dead_letter: true} -> retry_job(job_id)
+      _ -> {:error, :not_dead_letter}
     end
   end
 
+  @doc "Requeue every dead-lettered job in one statement. Returns `{:ok, count}`."
   def requeue_all_dead_letter_jobs do
-    count =
-      list_dead_letter_jobs()
-      |> Enum.reduce(0, fn job, acc ->
-        case requeue_dead_letter_job(job.id) do
-          {:ok, _} -> acc + 1
-          _ -> acc
-        end
-      end)
+    {count, queues} =
+      Repo.update_all(
+        from(j in Job, where: j.dead_letter == true and j.status == "discarded", select: j.queue_name),
+        set: reset_fields()
+      )
 
+    queues |> Enum.uniq() |> Enum.each(&ensure_queue_running/1)
     {:ok, count}
   end
 
@@ -141,20 +104,7 @@ defmodule DistributedTaskQueue do
     result =
       Repo.update_all(
         from(j in Job, where: j.id == ^job_id and j.status in ^@retry_from, select: j),
-        set: [
-          status: "pending",
-          dead_letter: false,
-          attempts: 0,
-          worker_id: nil,
-          attempted_by: nil,
-          error_message: nil,
-          scheduled_at: nil,
-          next_retry_at: nil,
-          started_at: nil,
-          completed_at: nil,
-          discarded_at: nil,
-          updated_at: DateTime.utc_now() |> DateTime.truncate(:second)
-        ]
+        set: reset_fields()
       )
 
     case result do
@@ -169,6 +119,24 @@ defmodule DistributedTaskQueue do
           _ -> {:error, :not_retryable}
         end
     end
+  end
+
+  # Everything a job needs cleared to run again from scratch, due now.
+  defp reset_fields do
+    [
+      status: "pending",
+      dead_letter: false,
+      attempts: 0,
+      worker_id: nil,
+      attempted_by: nil,
+      error_message: nil,
+      scheduled_at: nil,
+      next_retry_at: nil,
+      started_at: nil,
+      completed_at: nil,
+      discarded_at: nil,
+      updated_at: DateTime.utc_now() |> DateTime.truncate(:second)
+    ]
   end
 
   @doc """
@@ -341,6 +309,14 @@ defmodule DistributedTaskQueue do
     end
   end
 
+  @default_page 100
+  @max_page 1_000
+
+  @doc """
+  Jobs matching `"queue"` / `"status"`, oldest first, one page at a time:
+  `"limit"` (default #{@default_page}, max #{@max_page}) and `"after_id"` (the
+  last id of the previous page).
+  """
   def list_jobs_filtered(filters \\ %{}) do
     query = from j in Job, where: is_nil(j.deleted_at)
 
@@ -356,23 +332,32 @@ defmodule DistributedTaskQueue do
         status -> from j in query, where: j.status == ^status
       end
 
-    Repo.all(from j in query, order_by: [asc: j.inserted_at])
+    query |> paginate(filters) |> Repo.all()
   end
 
-  def list_upcoming_jobs do
-    Repo.all(from j in Job, where: j.scheduled_at > ^DateTime.utc_now())
+  defp paginate(query, filters) do
+    limit = (to_int(filters["limit"]) || @default_page) |> max(1) |> min(@max_page)
+    query = from j in query, order_by: [asc: j.id], limit: ^limit
+
+    case to_int(filters["after_id"]) do
+      nil -> query
+      after_id -> from j in query, where: j.id > ^after_id
+    end
   end
+
+  defp to_int(value) when is_integer(value), do: value
+
+  defp to_int(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {int, ""} -> int
+      _ -> nil
+    end
+  end
+
+  defp to_int(_), do: nil
 
   def list_jobs_in_queue(queue_name) do
     Repo.all(from j in Job, where: j.queue_name == ^queue_name)
-  end
-
-  def list_jobs_for_worker(queue_name, slot) do
-    Repo.all(
-      from j in Job,
-        where: j.queue_name == ^queue_name and j.worker_id == ^slot,
-        order_by: [asc: j.inserted_at]
-    )
   end
 
   def get_queue(queue_name), do: Repo.get_by(Queue, name: queue_name)
@@ -409,7 +394,7 @@ defmodule DistributedTaskQueue do
     attempted_by = "#{Node.self()}:#{queue_name}"
 
     Repo.transaction(fn ->
-      case Repo.one(claimable_job_query(queue_name, now)) do
+      case queue_name |> claimable_job_query(now) |> unpaused(queue_name) |> Repo.one() do
         nil -> Repo.rollback(:no_jobs)
         id -> mark_claimed(id, worker_id, attempted_by, now)
       end
@@ -427,6 +412,14 @@ defmodule DistributedTaskQueue do
       limit: 1,
       lock: "FOR UPDATE SKIP LOCKED",
       select: j.id
+  end
+
+  # Paused is read from the row, not this node's cache, so a pause made on
+  # another node stops claims here too. A subquery rather than a join, so
+  # FOR UPDATE locks only the job row, never the shared queue row.
+  defp unpaused(query, queue_name) do
+    paused = from q in Queue, where: q.name == ^queue_name and q.paused == true, select: 1
+    from j in query, where: not exists(paused)
   end
 
   # The SELECT already locked this row, so the UPDATE does not need to re-state
@@ -449,6 +442,36 @@ defmodule DistributedTaskQueue do
       _ -> Repo.rollback(:no_jobs)
     end
   end
+
+  @doc """
+  Record a worker's result, but only if `claimed` (the job as this worker
+  claimed it) still owns the row.
+
+  A run is identified by `attempted_by` + `started_at`, which a new claim or a
+  retry always changes. Without this fence, a worker the reaper gave up on (or
+  one whose node was cut off) could finish later and overwrite the result of
+  the run that replaced it. A stopped job is left stopped. Returns `{:ok, job}`
+  or `{:error, :stale | :not_found | changeset}`.
+  """
+  def settle_job(%Job{} = claimed, new_status, error_message \\ nil) do
+    Repo.transaction(fn ->
+      current = Repo.one(from j in Job, where: j.id == ^claimed.id, lock: "FOR UPDATE")
+
+      cond do
+        is_nil(current) -> Repo.rollback(:not_found)
+        not same_run?(current, claimed) -> Repo.rollback(:stale)
+        true -> current |> put_job_status(new_status, error_message) |> ok_or_rollback()
+      end
+    end)
+  end
+
+  defp same_run?(current, claimed) do
+    current.status != "cancelled" and current.attempted_by == claimed.attempted_by and
+      current.started_at == claimed.started_at
+  end
+
+  defp ok_or_rollback({:ok, value}), do: value
+  defp ok_or_rollback({:error, reason}), do: Repo.rollback(reason)
 
   def update_job_status(job_id, new_status, error_message \\ nil) do
     job = Repo.get(Job, job_id)
@@ -496,9 +519,13 @@ defmodule DistributedTaskQueue do
     |> Repo.update()
   end
 
-  # Exponential backoff: 15 * 2^attempts, capped at 1 hour.
-  # attempts=0 → 15s, 1 → 30s, 2 → 60s, 3 → 120s, …, 8+ → 3600s
-  defp backoff_seconds(attempts), do: min(15 * Integer.pow(2, attempts), 3_600)
+  # Exponential backoff: 15 * 2^attempts, capped at 1 hour, plus up to 25%
+  # random jitter so jobs that failed together (a receiver outage) do not all
+  # retry at the same instant. attempts=0 → 15-18s, 1 → 30-37s, …, 8+ → 3600-4500s
+  defp backoff_seconds(attempts) do
+    base = min(15 * Integer.pow(2, attempts), 3_600)
+    base + :rand.uniform(div(base, 4) + 1) - 1
+  end
 
   # Returns milliseconds until the earliest waiting job in the queue becomes claimable —
   # a retryable job's next_retry_at or a pending job's scheduled_at — or nil if none
@@ -547,16 +574,6 @@ defmodule DistributedTaskQueue do
         job
         |> Job.changeset(%{"deleted_at" => DateTime.utc_now(), "status" => "deleted"})
         |> Repo.update()
-    end
-  end
-
-  def hard_delete_job(job_id) do
-    job = Repo.get(Job, job_id)
-
-    if job do
-      Repo.delete(job)
-    else
-      {:error, "Job not found"}
     end
   end
 
@@ -805,8 +822,7 @@ defmodule DistributedTaskQueue do
   end
 
   defp put_next_run_at_if_schedule_changed(changeset) do
-    if Ecto.Changeset.changed?(changeset, :cron_expression) or
-         Ecto.Changeset.changed?(changeset, :interval_seconds) do
+    if Enum.any?([:cron_expression, :interval_seconds, :timezone], &Ecto.Changeset.changed?(changeset, &1)) do
       put_next_run_at(changeset)
     else
       changeset
